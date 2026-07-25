@@ -1,0 +1,346 @@
+//@version=6
+indicator("Malaysian SNR Emperor Methodology", "SNR Emperor v6", overlay = true, max_boxes_count = 180, max_lines_count = 100, max_labels_count = 180)
+
+// ============================================================================
+// Inputs
+// ============================================================================
+groupCore = "Core"
+leftBars = input.int(3, "Pivot left bars", minval = 1, group = groupCore)
+rightBars = input.int(3, "Pivot right bars", minval = 1, group = groupCore)
+atrLen = input.int(14, "ATR length", minval = 1, group = groupCore)
+zoneAtr = input.float(0.35, "Zone half-width ATR", minval = 0.05, step = 0.05, group = groupCore)
+maxZones = input.int(24, "Maximum active SNR zones", minval = 4, maxval = 60, group = groupCore)
+freshTouches = input.int(1, "Touches before unfresh", minval = 1, maxval = 5, group = groupCore)
+mergeOverlap = input.bool(true, "Merge overlapping SNR zones", group = groupCore)
+
+mtfGroup = "Multi-timeframe"
+midTf = input.timeframe("60", "Medium timeframe", group = mtfGroup)
+highTf = input.timeframe("240", "Higher timeframe", group = mtfGroup)
+useMtfFilter = input.bool(true, "Filter setups with HTF bias", group = mtfGroup)
+
+engineGroup = "Engines"
+displayMode = input.string("Clean", "Interface mode", options = ["Clean", "Full"], group = engineGroup)
+showZones = input.bool(true, "Show SNR zones", group = engineGroup)
+showGaps = input.bool(false, "Show GAP / Hidden GAP", group = engineGroup)
+showTrendlines = input.bool(false, "Show trendlines", group = engineGroup)
+showDashboard = input.bool(true, "Show dashboard", group = engineGroup)
+showLabels = input.bool(false, "Show setup labels", group = engineGroup)
+showZoneText = input.bool(false, "Show zone text", group = engineGroup)
+showEntrySignals = input.bool(true, "Show 3-stage entry signals", group = engineGroup)
+showTradePlan = input.bool(true, "Show RR trade plan on chart", group = engineGroup)
+maxGaps = input.int(12, "Maximum active GAP zones", minval = 1, maxval = 60, group = engineGroup)
+scoreThreshold = input.int(60, "Signal score threshold", minval = 1, maxval = 100, group = engineGroup)
+cleanMode = displayMode == "Clean"
+
+riskGroup = "Risk management"
+accountSize = input.float(10000, "Account size", minval = 0, group = riskGroup)
+riskPct = input.float(1.0, "Risk % per trade", minval = 0.1, maxval = 10, step = 0.1, group = riskGroup)
+rrTarget = input.float(2.0, "Reward/risk target", minval = 0.5, step = 0.25, group = riskGroup)
+stopAtr = input.float(1.0, "ATR stop buffer", minval = 0.1, step = 0.1, group = riskGroup)
+
+// ============================================================================
+// Utility module
+// ============================================================================
+atr = ta.atr(atrLen)
+bodyHigh(offset) => math.max(open[offset], close[offset])
+bodyLow(offset) => math.min(open[offset], close[offset])
+inRange(v, lo, hi) => v >= lo and v <= hi
+fmt(v) => str.tostring(v, format.mintick)
+
+// Non-repainting MTF values: lookahead is explicitly disabled.
+mtfEmaFast(tf) => request.security(syminfo.tickerid, tf, ta.ema(close, 21), gaps = barmerge.gaps_off, lookahead = barmerge.lookahead_off)
+mtfEmaSlow(tf) => request.security(syminfo.tickerid, tf, ta.ema(close, 55), gaps = barmerge.gaps_off, lookahead = barmerge.lookahead_off)
+
+midBull = mtfEmaFast(midTf) > mtfEmaSlow(midTf)
+highBull = mtfEmaFast(highTf) > mtfEmaSlow(highTf)
+midBear = mtfEmaFast(midTf) < mtfEmaSlow(midTf)
+highBear = mtfEmaFast(highTf) < mtfEmaSlow(highTf)
+htfBias = highBull and midBull ? 1 : highBear and midBear ? -1 : 0
+
+// ============================================================================
+// Automatic A/V SNR module
+// ============================================================================
+var box[] zoneBoxes = array.new_box()
+var float[] zoneTop = array.new_float()
+var float[] zoneBot = array.new_float()
+var int[] zoneType = array.new_int()       // 1 support (V), -1 resistance (A)
+var int[] zoneTouches = array.new_int()
+var int[] zoneBorn = array.new_int()
+var bool[] zoneWasInside = array.new_bool()
+
+// Optional higher-timeframe SNR context. These are informational and non-repainting.
+mtfPivotHigh(tf) => request.security(syminfo.tickerid, tf, ta.pivothigh(high, leftBars, rightBars), gaps = barmerge.gaps_off, lookahead = barmerge.lookahead_off)
+mtfPivotLow(tf) => request.security(syminfo.tickerid, tf, ta.pivotlow(low, leftBars, rightBars), gaps = barmerge.gaps_off, lookahead = barmerge.lookahead_off)
+midA = mtfPivotHigh(midTf)
+midV = mtfPivotLow(midTf)
+highA = mtfPivotHigh(highTf)
+highV = mtfPivotLow(highTf)
+
+zoneOverlaps(float top, float bot, int zType) =>
+    found = false
+    if array.size(zoneBoxes) > 0
+        for j = 0 to array.size(zoneBoxes) - 1
+            sameType = array.get(zoneType, j) == zType
+            overlaps = top >= array.get(zoneBot, j) and bot <= array.get(zoneTop, j)
+            found := found or (sameType and overlaps)
+    found
+
+addZone(float center, int zType, int bornBar, string origin) =>
+    half = nz(atr[rightBars], atr) * zoneAtr
+    top = center + half
+    bot = center - half
+    col = zType == 1 ? color.new(color.lime, 84) : color.new(color.red, 84)
+    brd = zType == 1 ? color.new(color.lime, 35) : color.new(color.red, 35)
+    shouldAdd = not mergeOverlap or not zoneOverlaps(top, bot, zType)
+    bx = shouldAdd ? box.new(bornBar, top, bar_index, bot, bgcolor = showZones ? col : color.new(col, 100), border_color = showZones ? brd : color.new(brd, 100), text = showZoneText ? origin : "", text_color = showZones and showZoneText ? brd : color.new(brd, 100), extend = extend.right) : na
+    if shouldAdd
+        array.push(zoneBoxes, bx)
+        array.push(zoneTop, top)
+        array.push(zoneBot, bot)
+        array.push(zoneType, zType)
+        array.push(zoneTouches, 0)
+        array.push(zoneBorn, bornBar)
+        array.push(zoneWasInside, false)
+    if shouldAdd and array.size(zoneBoxes) > maxZones
+        box.delete(array.shift(zoneBoxes))
+        array.shift(zoneTop)
+        array.shift(zoneBot)
+        array.shift(zoneType)
+        array.shift(zoneTouches)
+        array.shift(zoneBorn)
+        array.shift(zoneWasInside)
+
+ph = ta.pivothigh(high, leftBars, rightBars)
+pl = ta.pivotlow(low, leftBars, rightBars)
+if not na(ph) and barstate.isconfirmed
+    addZone(ph, -1, bar_index - rightBars, "A")
+if not na(pl) and barstate.isconfirmed
+    addZone(pl, 1, bar_index - rightBars, "V")
+
+float nearestSupTop = na
+float nearestSupBot = na
+float nearestResTop = na
+float nearestResBot = na
+bool nearestSupFresh = false
+bool nearestResFresh = false
+float nearestSupDist = 10e10
+float nearestResDist = 10e10
+
+if array.size(zoneBoxes) > 0 and barstate.isconfirmed
+    for i = 0 to array.size(zoneBoxes) - 1
+        top = array.get(zoneTop, i)
+        bot = array.get(zoneBot, i)
+        typ = array.get(zoneType, i)
+        born = array.get(zoneBorn, i)
+        inside = high >= bot and low <= top
+        reentryTouch = bar_index > born and inside and not array.get(zoneWasInside, i)
+        if reentryTouch
+            array.set(zoneTouches, i, array.get(zoneTouches, i) + 1)
+        array.set(zoneWasInside, i, inside)
+        isFresh = array.get(zoneTouches, i) < freshTouches
+        box.set_bgcolor(array.get(zoneBoxes, i), showZones ? (typ == 1 ? color.new(color.lime, isFresh ? 82 : 93) : color.new(color.red, isFresh ? 82 : 93)) : color.new(color.gray, 100))
+        if typ == 1 and close >= bot
+            d = math.abs(close - top)
+            if d < nearestSupDist
+                nearestSupDist := d
+                nearestSupTop := top
+                nearestSupBot := bot
+                nearestSupFresh := isFresh
+        if typ == -1 and close <= top
+            d = math.abs(bot - close)
+            if d < nearestResDist
+                nearestResDist := d
+                nearestResTop := top
+                nearestResBot := bot
+                nearestResFresh := isFresh
+
+atSupport = not na(nearestSupTop) and inRange(low, nearestSupBot, nearestSupTop)
+atResistance = not na(nearestResBot) and inRange(high, nearestResBot, nearestResTop)
+
+// ============================================================================
+// GAP and Hidden GAP module
+// ============================================================================
+var box[] gapBoxes = array.new_box()
+var float[] gapTopArr = array.new_float()
+var float[] gapBotArr = array.new_float()
+var int[] gapDirArr = array.new_int()
+bullGap = low > high[2]
+bearGap = high < low[2]
+hiddenBullGap = bodyLow(0) > bodyHigh(2) and low <= high[2]
+hiddenBearGap = bodyHigh(0) < bodyLow(2) and high >= low[2]
+if barstate.isconfirmed and (bullGap or bearGap or hiddenBullGap or hiddenBearGap)
+    gapTop = bullGap or hiddenBullGap ? low : low[2]
+    gapBot = bullGap or hiddenBullGap ? high[2] : high
+    gapBaseColor = bullGap or hiddenBullGap ? color.teal : color.orange
+    gapColor = showGaps ? color.new(gapBaseColor, 86) : color.new(gapBaseColor, 100)
+    gb = box.new(bar_index - 2, gapTop, bar_index, gapBot, bgcolor = gapColor, border_color = showGaps ? color.new(gapBaseColor, 25) : color.new(gapBaseColor, 100), text = showGaps and showZoneText ? (bullGap or bearGap ? "GAP" : "Hidden GAP") : "", extend = extend.right)
+    array.push(gapBoxes, gb)
+    array.push(gapTopArr, gapTop)
+    array.push(gapBotArr, gapBot)
+    array.push(gapDirArr, bullGap or hiddenBullGap ? 1 : -1)
+    if array.size(gapBoxes) > maxGaps
+        box.delete(array.shift(gapBoxes))
+        array.shift(gapTopArr)
+        array.shift(gapBotArr)
+        array.shift(gapDirArr)
+
+// ============================================================================
+// Breakout and engulfing modules
+// ============================================================================
+internalHigh = ta.highest(high, leftBars + rightBars + 1)[1]
+internalLow = ta.lowest(low, leftBars + rightBars + 1)[1]
+internalBullBreak = close > internalHigh and close[1] <= internalHigh
+internalBearBreak = close < internalLow and close[1] >= internalLow
+externalBullBreak = not na(nearestResTop) and close > nearestResTop and close[1] <= nearestResTop
+externalBearBreak = not na(nearestSupBot) and close < nearestSupBot and close[1] >= nearestSupBot
+
+bullBodyEngulf = close > open and bodyHigh(0) > bodyHigh(1) and bodyLow(0) < bodyLow(1)
+bearBodyEngulf = close < open and bodyHigh(0) > bodyHigh(1) and bodyLow(0) < bodyLow(1)
+perfectBullEngulf = bullBodyEngulf and high > high[1] and low < low[1]
+perfectBearEngulf = bearBodyEngulf and high > high[1] and low < low[1]
+hiddenBullEngulf = close > open and close > high[1] and bodyLow(0) >= bodyLow(1)
+hiddenBearEngulf = close < open and close < low[1] and bodyHigh(0) <= bodyHigh(1)
+qmBull = low < low[2] and close > high[1]
+qmBear = high > high[2] and close < low[1]
+failedBullEngulf = bullBodyEngulf[1] and close < low[1]
+failedBearEngulf = bearBodyEngulf[1] and close > high[1]
+engulfBullScore = perfectBullEngulf ? 25 : hiddenBullEngulf ? 18 : qmBull ? 16 : failedBearEngulf ? 14 : 0
+engulfBearScore = perfectBearEngulf ? 25 : hiddenBearEngulf ? 18 : qmBear ? 16 : failedBullEngulf ? 14 : 0
+engulfName = perfectBullEngulf or perfectBearEngulf ? "Perfect" : hiddenBullEngulf or hiddenBearEngulf ? "Hidden" : qmBull or qmBear ? "QM" : failedBullEngulf or failedBearEngulf ? "Failed" : "None"
+
+// ============================================================================
+// Trendline and roadblock modules
+// ============================================================================
+var line supTl = na
+var line resTl = na
+var float lastPl = na
+var int lastPlBar = na
+var float prevPl = na
+var int prevPlBar = na
+var float lastPh = na
+var int lastPhBar = na
+var float prevPh = na
+var int prevPhBar = na
+if not na(pl)
+    prevPl := lastPl
+    prevPlBar := lastPlBar
+    lastPl := pl
+    lastPlBar := bar_index - rightBars
+    if showTrendlines and not na(prevPl)
+        line.delete(supTl)
+        supTl := line.new(prevPlBar, prevPl, lastPlBar, lastPl, extend = extend.right, color = color.new(color.lime, 15), width = 2)
+if not na(ph)
+    prevPh := lastPh
+    prevPhBar := lastPhBar
+    lastPh := ph
+    lastPhBar := bar_index - rightBars
+    if showTrendlines and not na(prevPh)
+        line.delete(resTl)
+        resTl := line.new(prevPhBar, prevPh, lastPhBar, lastPh, extend = extend.right, color = color.new(color.red, 15), width = 2)
+
+supTlPrice = na(supTl) ? na : line.get_price(supTl, bar_index)
+resTlPrice = na(resTl) ? na : line.get_price(resTl, bar_index)
+tlBullConfluence = not na(supTlPrice) and math.abs(close - supTlPrice) <= atr * 0.35
+tlBearConfluence = not na(resTlPrice) and math.abs(close - resTlPrice) <= atr * 0.35
+gapRoadblockLong = false
+gapRoadblockShort = false
+if array.size(gapBoxes) > 0
+    for g = 0 to array.size(gapBoxes) - 1
+        gTop = array.get(gapTopArr, g)
+        gBot = array.get(gapBotArr, g)
+        gapRoadblockLong := gapRoadblockLong or (gBot > close and gBot - close < atr * rrTarget)
+        gapRoadblockShort := gapRoadblockShort or (gTop < close and close - gTop < atr * rrTarget)
+roadblockLong = (not na(nearestResBot) and nearestResBot > close and nearestResBot - close < atr * rrTarget) or gapRoadblockLong or (not na(resTlPrice) and resTlPrice > close and resTlPrice - close < atr)
+roadblockShort = (not na(nearestSupTop) and nearestSupTop < close and close - nearestSupTop < atr * rrTarget) or gapRoadblockShort or (not na(supTlPrice) and supTlPrice < close and close - supTlPrice < atr)
+
+// ============================================================================
+// Storyline, setup classifier, probability scoring, and risk module
+// ============================================================================
+bullAllowed = not useMtfFilter or htfBias >= 0
+bearAllowed = not useMtfFilter or htfBias <= 0
+longStory = bullAllowed and (atSupport or externalBullBreak or internalBullBreak) and not roadblockLong
+shortStory = bearAllowed and (atResistance or externalBearBreak or internalBearBreak) and not roadblockShort
+
+setupLong1 = atSupport and nearestSupFresh and engulfBullScore >= 18
+setupShort1 = atResistance and nearestResFresh and engulfBearScore >= 18
+setupLong2 = externalBullBreak or (internalBullBreak and atSupport)
+setupShort2 = externalBearBreak or (internalBearBreak and atResistance)
+setupLong3 = (bullGap or hiddenBullGap) and tlBullConfluence
+setupShort3 = (bearGap or hiddenBearGap) and tlBearConfluence
+setupLong4 = qmBull or failedBearEngulf
+setupShort4 = qmBear or failedBullEngulf
+longSetup = setupLong1 ? "Setup 1" : setupLong2 ? "Setup 2" : setupLong3 ? "Setup 3" : setupLong4 ? "Setup 4" : "None"
+shortSetup = setupShort1 ? "Setup 1" : setupShort2 ? "Setup 2" : setupShort3 ? "Setup 3" : setupShort4 ? "Setup 4" : "None"
+
+longScore = math.min(100, (htfBias == 1 ? 20 : htfBias == 0 ? 8 : 0) + (nearestSupFresh ? 15 : 5) + engulfBullScore + (tlBullConfluence ? 15 : 0) + (externalBullBreak ? 15 : internalBullBreak ? 8 : 0) + (roadblockLong ? -20 : 10))
+shortScore = math.min(100, (htfBias == -1 ? 20 : htfBias == 0 ? 8 : 0) + (nearestResFresh ? 15 : 5) + engulfBearScore + (tlBearConfluence ? 15 : 0) + (externalBearBreak ? 15 : internalBearBreak ? 8 : 0) + (roadblockShort ? -20 : 10))
+// Three-stage entry model required by the course notes:
+// S1 = location/storyline, S2 = method confirmation, S3 = executable score threshold.
+longS1 = barstate.isconfirmed and bullAllowed and (atSupport or externalBullBreak or internalBullBreak or bullGap or hiddenBullGap or qmBull)
+shortS1 = barstate.isconfirmed and bearAllowed and (atResistance or externalBearBreak or internalBearBreak or bearGap or hiddenBearGap or qmBear)
+longS2 = barstate.isconfirmed and longS1 and longSetup != "None" and (engulfBullScore > 0 or externalBullBreak or internalBullBreak or tlBullConfluence)
+shortS2 = barstate.isconfirmed and shortS1 and shortSetup != "None" and (engulfBearScore > 0 or externalBearBreak or internalBearBreak or tlBearConfluence)
+longSignal = longS2 and longStory and longScore >= scoreThreshold
+shortSignal = shortS2 and shortStory and shortScore >= scoreThreshold
+
+longStop = close - atr * stopAtr
+shortStop = close + atr * stopAtr
+longTarget = close + (close - longStop) * rrTarget
+shortTarget = close - (shortStop - close) * rrTarget
+riskCash = accountSize * riskPct / 100.0
+longQty = riskCash / math.max(close - longStop, syminfo.mintick)
+shortQty = riskCash / math.max(shortStop - close, syminfo.mintick)
+
+// ============================================================================
+// Visuals, dashboard, and alerts
+// ============================================================================
+plotshape(showEntrySignals and not cleanMode and longS1, title = "Buy S1 storyline", style = shape.circle, location = location.belowbar, color = color.new(color.lime, 45), size = size.tiny, text = "S1")
+plotshape(showEntrySignals and not cleanMode and shortS1, title = "Sell S1 storyline", style = shape.circle, location = location.abovebar, color = color.new(color.red, 45), size = size.tiny, text = "S1")
+plotshape(showEntrySignals and not cleanMode and longS2, title = "Buy S2 confirmation", style = shape.diamond, location = location.belowbar, color = color.new(color.lime, 15), size = size.tiny, text = "S2")
+plotshape(showEntrySignals and not cleanMode and shortS2, title = "Sell S2 confirmation", style = shape.diamond, location = location.abovebar, color = color.new(color.red, 15), size = size.tiny, text = "S2")
+plotshape(showEntrySignals and longSignal, title = "Buy S3 execution", style = shape.triangleup, location = location.belowbar, color = color.lime, size = size.small, text = "S3 BUY")
+plotshape(showEntrySignals and shortSignal, title = "Sell S3 execution", style = shape.triangledown, location = location.abovebar, color = color.red, size = size.small, text = "S3 SELL")
+plot(showTradePlan and longSignal ? longStop : na, "Long stop", color = color.new(color.red, 0), style = plot.style_linebr)
+plot(showTradePlan and longSignal ? longTarget : na, "Long target", color = color.new(color.lime, 0), style = plot.style_linebr)
+plot(showTradePlan and shortSignal ? shortStop : na, "Short stop", color = color.new(color.red, 0), style = plot.style_linebr)
+plot(showTradePlan and shortSignal ? shortTarget : na, "Short target", color = color.new(color.lime, 0), style = plot.style_linebr)
+
+if (showLabels or showTradePlan) and longSignal
+    label.new(bar_index, low, longSetup + " S3" + "\nP=" + str.tostring(longScore) + "% RR=" + str.tostring(rrTarget, "#.##") + "R" + "\nEntry=" + fmt(close) + "\nSL=" + fmt(longStop) + " TP=" + fmt(longTarget) + "\nQty=" + str.tostring(longQty, "#.##"), style = label.style_label_up, color = color.new(color.lime, 10), textcolor = color.black)
+if (showLabels or showTradePlan) and shortSignal
+    label.new(bar_index, high, shortSetup + " S3" + "\nP=" + str.tostring(shortScore) + "% RR=" + str.tostring(rrTarget, "#.##") + "R" + "\nEntry=" + fmt(close) + "\nSL=" + fmt(shortStop) + " TP=" + fmt(shortTarget) + "\nQty=" + str.tostring(shortQty, "#.##"), style = label.style_label_down, color = color.new(color.red, 10), textcolor = color.white)
+
+var table dash = table.new(position.top_right, 2, 10, border_width = 1)
+if showDashboard and barstate.islast
+    biasTxt = htfBias == 1 ? "Bullish" : htfBias == -1 ? "Bearish" : "Mixed"
+    table.cell(dash, 0, 0, "SNR Emperor", bgcolor = color.new(color.blue, 70), text_color = color.white)
+    table.cell(dash, 1, 0, syminfo.ticker, bgcolor = color.new(color.blue, 70), text_color = color.white)
+    table.cell(dash, 0, 1, "MTF Bias")
+    table.cell(dash, 1, 1, biasTxt)
+    table.cell(dash, 0, 2, "Support")
+    table.cell(dash, 1, 2, na(nearestSupTop) ? "n/a" : fmt(nearestSupBot) + "-" + fmt(nearestSupTop) + (nearestSupFresh ? " Fresh" : " Unfresh"))
+    table.cell(dash, 0, 3, "Resistance")
+    table.cell(dash, 1, 3, na(nearestResTop) ? "n/a" : fmt(nearestResBot) + "-" + fmt(nearestResTop) + (nearestResFresh ? " Fresh" : " Unfresh"))
+    table.cell(dash, 0, 4, "Engulfing")
+    table.cell(dash, 1, 4, engulfName)
+    table.cell(dash, 0, 5, "Roadblock")
+    table.cell(dash, 1, 5, roadblockLong ? "Long" : roadblockShort ? "Short" : "Clear")
+    table.cell(dash, 0, 6, "Long")
+    table.cell(dash, 1, 6, longSetup + " " + (longSignal ? "S3" : longS2 ? "S2" : longS1 ? "S1" : "-") + " / " + str.tostring(longScore) + "%")
+    table.cell(dash, 0, 7, "Short")
+    table.cell(dash, 1, 7, shortSetup + " " + (shortSignal ? "S3" : shortS2 ? "S2" : shortS1 ? "S1" : "-") + " / " + str.tostring(shortScore) + "%")
+    table.cell(dash, 0, 8, "HTF A/V")
+    table.cell(dash, 1, 8, "M:" + (na(midA) ? "-" : "A") + (na(midV) ? "-" : "V") + " H:" + (na(highA) ? "-" : "A") + (na(highV) ? "-" : "V"))
+    table.cell(dash, 0, 9, "Risk")
+    table.cell(dash, 1, 9, "$" + str.tostring(riskCash, "#.##") + " @ " + str.tostring(rrTarget, "#.##") + "R")
+
+alertcondition(longS1, "SNR Emperor Buy S1", "SNR Emperor buy S1 storyline on {{ticker}} {{interval}}")
+alertcondition(shortS1, "SNR Emperor Sell S1", "SNR Emperor sell S1 storyline on {{ticker}} {{interval}}")
+alertcondition(longS2, "SNR Emperor Buy S2", "SNR Emperor buy S2 confirmation on {{ticker}} {{interval}}")
+alertcondition(shortS2, "SNR Emperor Sell S2", "SNR Emperor sell S2 confirmation on {{ticker}} {{interval}}")
+alertcondition(longSignal, "SNR Emperor Buy S3", "SNR Emperor buy S3 execution with RR plan on {{ticker}} {{interval}}")
+alertcondition(shortSignal, "SNR Emperor Sell S3", "SNR Emperor sell S3 execution with RR plan on {{ticker}} {{interval}}")
+alertcondition(externalBullBreak, "External bullish breakout", "External bullish SNR breakout on {{ticker}} {{interval}}")
+alertcondition(externalBearBreak, "External bearish breakout", "External bearish SNR breakout on {{ticker}} {{interval}}")
+alertcondition(bullGap or bearGap or hiddenBullGap or hiddenBearGap, "GAP detected", "SNR Emperor GAP or Hidden GAP detected on {{ticker}} {{interval}}")
+alertcondition(roadblockLong or roadblockShort, "Roadblock detected", "SNR Emperor roadblock detected on {{ticker}} {{interval}}")
